@@ -6,8 +6,8 @@
 // 動作モード設定
 #define MODE_TAG 0              //測定対象
 #define MODE_ANCHOR 1           //基準
-//#define UWB_MODE MODE_ANCHOR
-#define UWB_MODE MODE_TAG
+#define UWB_MODE MODE_ANCHOR
+//#define UWB_MODE MODE_TAG
 
 // GPIO設定
 #define UWB_RX  4
@@ -118,10 +118,16 @@ void showDistance(int distance){
     // 測定距離を大きく表示
     display.setTextSize(3);
     display.setCursor(0, 27);
-    display.print(distance);
-
-    display.setTextSize(2);
-    display.print("cm");
+    // 100cm未満はcm、100cm以上はmで表示
+    if (distance < 100) {
+        display.print(distance);
+        display.setTextSize(2);
+        display.print("cm");
+    } else {
+        display.print(distance / 100.0f, 2);
+        display.setTextSize(2);
+        display.print("m");
+    }
 
     // RSSI表示
     display.setTextSize(1);
@@ -186,51 +192,6 @@ bool readUWBLine(String& response){
     return false;
 }
 
-// 受信データの解析
-#if 0
-void processResponse(const String& response){
-    Serial.print("RX: ");
-    Serial.println(response);
-
-    // ANCHORの距離測定結果を解析
-    // 例：+ANCHOR_RCV=TAG00001,0,,37 cm
-    if (response.startsWith("+ANCHOR_RCV=")) {
-
-        // 3番目のカンマを検索
-        int pos1 = response.indexOf(',');
-        if (pos1 < 0) return;
-
-        int pos2 = response.indexOf(',', pos1 + 1);
-        if (pos2 < 0) return;
-
-        int pos3 = response.indexOf(',', pos2 + 1);
-        if (pos3 < 0) return;
-
-        // 距離を表す文字列を取得
-        int cmPos = response.indexOf("cm", pos3 + 1);
-        if (cmPos < 0) return;
-
-        String distanceStr = response.substring(
-            pos3 + 1, cmPos
-        );
-
-        distanceStr.trim();
-
-        if (distanceStr.length() == 0) return;
-        if (!isDigit(distanceStr[0])) return;
-
-        // 文字列を整数に変換
-        distanceCm = distanceStr.toInt();
-
-        Serial.print("Distance: ");
-        Serial.print(distanceCm);
-        Serial.println(" cm");
-
-        // OLEDに距離を表示
-        showDistance(distanceCm);
-    }
-}
-#endif
 // 受信データの解析
 bool processResponse(const String& response){
     Serial.print("RX: ");
@@ -305,95 +266,6 @@ bool processResponse(const String& response){
 }
 
 // ATコマンド送信・応答確認
-#if 0 //old
-bool sendCommand(const String& command, bool ranging = false){
-    // 設定変更後の内部処理完了を待つ
-    // 待ち時間がないとAT+CHANNELなどで応答タイムアウトが発生
-    if (!ranging) {
-        delay(1000);
-    }
-
-
-    Serial.print("TX: ");
-    Serial.println(command);
-
-    Serial1.print(command);
-    Serial1.print("\r\n");
-    Serial1.flush();
-
-    unsigned long start = millis();
-
-    while (millis() - start < 2000) {
-        if (Serial1.available()) {
-            String response = Serial1.readStringUntil('\n');
-            response.trim();
-
-            if (response.length() == 0) {
-                continue;
-            }
-            Serial.print("RX: ");
-            Serial.println(response);
-
-            if (response == "+OK") {
-                return true;
-            }
-
-            // 距離測定結果も正常応答として扱う
-            if (ranging &&
-                response.startsWith("+ANCHOR_RCV=")) {
-                return true;
-            }
-
-            if (response.startsWith("+ERR")) {
-                return false;
-            }
-        }
-
-        delay(1);
-    }
-
-    Serial.println("Response timeout");
-    return false;
-}
-#elif 0 //old2
-// ATコマンド送信・応答確認
-bool sendCommand(const String& command, bool ranging = false){
-    // 設定変更後の内部処理完了を待つ
-    // 待ち時間がないとAT+CHANNELなどでタイムアウトが発生
-    if (!ranging) {
-        delay(1000);
-    }
-
-    Serial.print("TX: ");
-    Serial.println(command);
-
-    Serial1.print(command);
-    Serial1.print("\r\n");
-    Serial1.flush();
-
-    unsigned long start = millis();
-    unsigned long timeout = ranging ? 2000 : 5000;
-
-    while (millis() - start < timeout) {
-        String response;
-        if (readUWBLine(response)) {
-            processResponse(response);
-            if (response == "+OK") return true;
-
-            // 距離測定結果も正常応答として扱う
-            if (ranging && response.startsWith("+ANCHOR_RCV=")) return true;
-
-            if (response.startsWith("+ERR")) return false;
-        }
-
-        delay(1);
-    }
-
-    Serial.println("Response timeout");
-    return false;
-}
-#else
-// ATコマンド送信・応答確認
 bool sendCommand(const String& command, bool ranging = false){
 
     // 設定変更後の内部処理完了を待つ
@@ -442,7 +314,6 @@ bool sendCommand(const String& command, bool ranging = false){
     Serial.println("Response timeout");
     return false;
 }
-#endif
 
 
 // UWB初期設定
@@ -522,63 +393,6 @@ void setup(){
     }
 }
 
-#if 0 //old
-void loop(){
-    if (!initialized) {
-        delay(1000);
-        return;
-    }
-
-    // 非同期の受信データを表示
-    while (Serial1.available()) {
-        Serial.write(Serial1.read());
-    }
-
-    #if UWB_MODE == MODE_ANCHOR
-    static unsigned long lastMeasure = 0;
-    if (millis() - lastMeasure >= MEASURE_INTERVAL) {
-        lastMeasure = millis();
-        //
-        if (!sendCommand( "AT+ANCHOR_SEND=" + String(TAG_ADDRESS) + ",4,PING", true)) {
-            Serial.println("Ranging Failed");
-        }
-    }
-
-    #endif
-    delay(1);
-}
-#elif 0 //old2
-void loop(){
-    if (!initialized) {
-        delay(1000);
-        return;
-    }
-
-    // 非同期の受信データを取得・解析
-    String response;
-
-    while (readUWBLine(response)) {
-        processResponse(response);
-    }
-
-    #if UWB_MODE == MODE_ANCHOR
-
-        static unsigned long lastMeasure = 0;
-
-        if (millis() - lastMeasure >= MEASURE_INTERVAL) {
-            lastMeasure = millis();
-
-            if (!sendCommand("AT+ANCHOR_SEND=" + String(TAG_ADDRESS) + ",4,PING", true)) {
-                Serial.println("Ranging Failed");
-                showOLEDStatus("ERROR");
-            }
-        }
-
-    #endif
-
-    delay(1);
-}
-#else
 void loop(){
     if (!initialized) {
         delay(1000);
@@ -633,5 +447,4 @@ void loop(){
 
     delay(1);
 }
-#endif
 
