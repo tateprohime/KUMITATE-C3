@@ -10,17 +10,13 @@ KUMITATE-C3（ESP32-C3）とREYAX RYUW122_LiteをUARTで接続し、UWB（Ultra 
 
 本プロジェクトでは、UWBモジュールの使い方の確認と、測距精度・通信距離・応答性能の評価を目的としています。
 
+## UWBの距離測定原理
+
+![原理](./UWB_TWR_principle.png)
+
 ## 実験構成
 
-```text
-KUMITATE-C3                 KUMITATE-C3
-    UART                        UART
-      |                           |
-RYUW122_Lite  <-- UWB通信 -->  RYUW122_Lite
-   ANCHOR                         TAG
-      |
-   OLED表示
-```
+![システム構成図](./KUMITATE-C3_UWB_system.png)
 
 - ANCHOR：測距要求を送信し、測定距離を取得する側
 - TAG：ANCHORからの測距要求に応答する側
@@ -134,6 +130,7 @@ TAG側に書き込む場合は `UWB_MODE` を `MODE_TAG` に変更する。
 ## ATコマンドの設定
 
 ![ATコマンドの流れ](./KUMITATE-C3_RYUW122_AT_flow.png)
+
 
 ### 共通設定
 
