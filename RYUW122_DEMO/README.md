@@ -36,6 +36,8 @@ RYUW122_Lite  <-- UWB通信 -->  RYUW122_Lite
 
 ## ハードウェア接続
 
+![配線図](./KUMITATE-C3_RYUW122_wiring.png)
+
 | RYUW122_Lite端子 | KUMITATE-C3端子 | 内容 |
 | --- | --- | --- |
 | 1: VDD | 3.3V | 電源 |
@@ -130,6 +132,8 @@ TAG側に書き込む場合は `UWB_MODE` を `MODE_TAG` に変更する。
 - 測距要求データ・応答データの長さは文字列から自動計算する。
 
 ## ATコマンドの設定
+
+![ATコマンドの流れ](./KUMITATE-C3_RYUW122_AT_flow.png)
 
 ### 共通設定
 
