@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include <Preferences.h>     // ESP32のNVSに設定値を保存
 
 // 動作モード設定
 #define MODE_TAG 0              //測定対象
@@ -13,6 +14,16 @@
 #define UWB_RX  4
 #define UWB_TX  5
 #define UWB_RST 6
+
+// スイッチ設定（押下時LOW）
+#define SW1_PIN 21              // キャリブレーション / 測定周期確定
+#define SW2_PIN 3               // 測定周期設定 / キャリブレーション実行
+#define SW3_PIN 9               // RAW/AVE切替 / 周期+100ms / キャリブレーション中止
+#define SW4_PIN 8               // 周期-100ms / 一時停止・再開
+#define CAL_REFERENCE_CM 15     // 基準距離(cm)
+#define CAL_MIN_CM (-100)       // AT+CAL設定範囲
+#define CAL_MAX_CM 100
+#define SW_DEBOUNCE_MS 30
 
 // OLED設定
 #define OLED_SDA     1
@@ -28,9 +39,14 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 #define TAG_ADDRESS    "TAG00001"
 #define NETWORK_KEY    "00000000000000000000000000000000"
 
-#define MEASURE_INTERVAL    1000    //測定周期
+#define MEASURE_INTERVAL    1000    // NVSに設定値がない場合の初期周期(ms)
+#define MEASURE_INTERVAL_MIN 100    // 最小測定周期(ms)
+#define MEASURE_INTERVAL_MAX 3000   // 最大測定周期(ms)
+#define MEASURE_INTERVAL_STEP 100   // 周期の変更幅(ms)
 #define RANGING_TIMEOUT     2000    // 測距結果のタイムアウト時間(ms)
 #define NO_SIGNAL_COUNT     3       // 通信途絶と判定する連続失敗回数
+#define AVERAGE_SAMPLES     10      // 移動平均の測距回数
+#define MODE_NOTICE_MS      1000    // RAW/AVE切替表示時間(ms)
 
 // UWB通信時のペイロード 1byte
 #define ANCHOR_PAYLOAD "P"
@@ -56,11 +72,177 @@ bool oledReady = false;
 int distanceCm = -1;
 String receiveBuffer = "";
 
+#if UWB_MODE == MODE_ANCHOR
+bool calibrationMode = false;
+// キャリブレーション画面に表示する現在のAT+CAL設定値
+int currentCalibrationCm = 0;
+bool calibrationValueKnown = false;
+bool measurementPaused = false;
+
+// 移動平均設定（起動時はRAW MODE）
+bool averageMode = false;
+int distanceSamples[AVERAGE_SAMPLES] = {0};
+uint8_t sampleIndex = 0;
+uint8_t sampleCount = 0;
+int64_t sampleSum = 0;
+bool normalDistanceValid = false;
+
+// モード切替時の一時表示
+bool modeNoticeActive = false;
+unsigned long modeNoticeStart = 0;
+
+// 移動平均の履歴を初期化
+void resetDistanceAverage(){
+    sampleIndex = 0;
+    sampleCount = 0;
+    sampleSum = 0;
+}
+
+// 有効な測距結果だけをリングバッファに追加
+// RAW MODE中も履歴を蓄積し、AVE MODEへの切替時に利用する
+void addDistanceSample(int distance){
+    if (sampleCount == AVERAGE_SAMPLES) {
+        sampleSum -= distanceSamples[sampleIndex];
+    } else {
+        sampleCount++;
+    }
+
+    distanceSamples[sampleIndex] = distance;
+    sampleSum += distance;
+    sampleIndex = (sampleIndex + 1) % AVERAGE_SAMPLES;
+}
+
+// OLEDに表示する距離を取得（cm単位）
+int getDisplayDistance(int rawDistance){
+    if (!averageMode || sampleCount == 0) return rawDistance;
+
+    // 10回未満は取得済みの有効データで平均し、整数cmに四捨五入
+    return (int)((sampleSum + sampleCount / 2) / sampleCount);
+}
+
+// 測定周期設定
+#define NVS_NAMESPACE "uwb_demo"
+#define NVS_INTERVAL_KEY "interval_ms"
+uint32_t measureInterval = MEASURE_INTERVAL;     // 実際に使用する測定周期
+uint32_t editingInterval = MEASURE_INTERVAL;     // 設定画面で変更中の周期
+bool intervalSettingMode = false;
+bool swRaw[4] = {HIGH, HIGH, HIGH, HIGH};
+bool swStable[4] = {HIGH, HIGH, HIGH, HIGH};
+unsigned long swChangedAt[4] = {0, 0, 0, 0};
+const int swPins[4] = {SW1_PIN, SW2_PIN, SW3_PIN, SW4_PIN};
+
+// 測定周期の設定値をチェック
+bool isValidMeasureInterval(uint32_t interval){
+    return interval >= MEASURE_INTERVAL_MIN &&
+           interval <= MEASURE_INTERVAL_MAX &&
+           interval % MEASURE_INTERVAL_STEP == 0;
+}
+
+// 起動時にNVSから測定周期を読み出す
+void loadMeasureInterval(){
+    measureInterval = MEASURE_INTERVAL;
+    Preferences preferences;
+
+    // 保存値がない初回起動時もデフォルト周期で動作する
+    if (preferences.begin(NVS_NAMESPACE, true)) {
+        uint32_t savedInterval = preferences.getUInt(
+            NVS_INTERVAL_KEY, MEASURE_INTERVAL
+        );
+        preferences.end();
+
+        if (isValidMeasureInterval(savedInterval)) {
+            measureInterval = savedInterval;
+        }
+    }
+
+    Serial.printf("Measure interval: %lu ms\n", (unsigned long)measureInterval);
+}
+
+// SW1で確定した測定周期をNVSに保存する
+bool saveMeasureInterval(uint32_t interval){
+    if (!isValidMeasureInterval(interval)) return false;
+
+    Preferences preferences;
+    if (!preferences.begin(NVS_NAMESPACE, false)) return false;
+
+    // 同じ値ならフラッシュに再書き込みしない
+    uint32_t savedInterval = preferences.getUInt(NVS_INTERVAL_KEY, 0);
+    bool saved = (savedInterval == interval);
+
+    if (!saved) {
+        saved = preferences.putUInt(NVS_INTERVAL_KEY, interval) == sizeof(uint32_t);
+
+        // 保存内容を読み返して確認する
+        if (saved) {
+            saved = preferences.getUInt(NVS_INTERVAL_KEY, 0) == interval;
+        }
+    }
+
+    preferences.end();
+    return saved;
+}
+
+// スイッチ初期化
+void initSwitches(){
+    for (int i = 0; i < 4; i++) {
+        pinMode(swPins[i], INPUT_PULLUP);
+        swRaw[i] = swStable[i] = digitalRead(swPins[i]);
+        swChangedAt[i] = millis();
+    }
+}
+
+// チャタリング除去・押下エッジ検出（長押しで再実行しない）
+bool switchPressed(int index){
+    bool level = digitalRead(swPins[index]);
+    unsigned long now = millis();
+    if (level != swRaw[index]) {
+        swRaw[index] = level;
+        swChangedAt[index] = now;
+    }
+    if (level != swStable[index] &&
+        now - swChangedAt[index] >= SW_DEBOUNCE_MS) {
+        swStable[index] = level;
+        return level == LOW;
+    }
+    return false;
+}
+#endif
+
 // 測距成功率を計算
 int getSuccessRate(){
     if (measureCount == 0) return 0;
     return (int)(successCount * 100ULL / measureCount);
 }
+
+#if UWB_MODE == MODE_ANCHOR
+// 通常画面のDISTANCE行右側に一時的にモード名を描画する
+// display.display()は呼び出し元で実行
+void drawModeNotice(){
+    if (!modeNoticeActive) return;
+
+    // 測距応答待ちなどで1秒を経過した場合は描画しない
+    if (millis() - modeNoticeStart >= MODE_NOTICE_MS) {
+        modeNoticeActive = false;
+        return;
+    }
+
+    display.fillRect(80, 16, 48, 8, SSD1306_BLACK);
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(80, 16);
+    display.print(averageMode ? "AVE MODE" : "RAW MODE");
+}
+
+// 一時表示を消去（他の表示内容は維持）
+void clearModeNotice(){
+    if (!modeNoticeActive) return;
+    modeNoticeActive = false;
+    if (!oledReady) return;
+
+    display.fillRect(80, 16, 48, 8, SSD1306_BLACK);
+    display.display();
+}
+#endif
 
 // OLEDステータス表示
 void showOLEDStatus(const String& status){
@@ -90,8 +272,35 @@ void showOLEDStatus(const String& status){
     display.setCursor(0, 28);
     display.println(status);
 
+#if UWB_MODE == MODE_ANCHOR
+    drawModeNotice();
+#endif
     display.display();
 }
+
+#if UWB_MODE == MODE_ANCHOR
+// 一時停止・再開時は右上の表示だけを更新
+// 距離・RSSI・応答時間など、その他の表示はそのまま保持する
+void showPauseStatus(bool paused){
+    if (!oledReady) return;
+
+    // 成功率の表示領域だけを消去（PAUSEDは6文字×6px）
+    display.fillRect(92, 0, 36, 8, SSD1306_BLACK);
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+
+    if (paused) {
+        display.setCursor(92, 0);
+        display.print("PAUSED");
+    } else if (measureCount > 0) {
+        display.setCursor(100, 0);
+        display.print(getSuccessRate());
+        display.print("%");
+    }
+
+    display.display();
+}
+#endif
 
 // OLED距離表示
 void showDistance(int distance){
@@ -140,8 +349,109 @@ void showDistance(int distance){
     display.print(responseTimeUs / 1000.0f, 1);
     display.print("ms");
 
+#if UWB_MODE == MODE_ANCHOR
+    drawModeNotice();
+#endif
     display.display();
 }
+
+#if UWB_MODE == MODE_ANCHOR
+// OLED測定周期設定画面
+void showIntervalScreen(bool saveFailed = false){
+    if (!oledReady) return;
+
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.println("MEASURE INTERVAL");
+    display.drawFastHLine(0, 12, 128, SSD1306_WHITE);
+
+    display.setCursor(0, 16);
+    if (saveFailed) {
+        display.println("NVS SAVE ERROR");
+    } else {
+        display.print("Current: ");
+        display.print(measureInterval);
+        display.println("ms");
+    }
+
+    // 変更中の測定周期を大きく表示
+    display.setTextSize(2);
+    display.setCursor(0, 27);
+    display.print(editingInterval);
+    display.print(" ms");
+
+    display.setTextSize(1);
+    display.setCursor(0, 45);
+    display.println("SW3:+100 SW4:-100");
+    display.setCursor(0, 56);
+    display.println("SW1: Save");
+    display.display();
+}
+
+// OLEDキャリブレーション画面
+void showCalibrationScreen(const String& status = ""){
+    if (!oledReady) return;
+
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.println("CALIBRATION");
+    display.drawFastHLine(0, 12, 128, SSD1306_WHITE);
+    display.setCursor(0, 17);
+    if (status.length() == 0) {
+        display.println("Place units");
+        display.print(CAL_REFERENCE_CM);
+        display.println("cm apart");
+    } else {
+        display.println(status);
+    }
+    // 現在の距離補正値を表示（0cmは補正なし）
+    display.setCursor(0, 35);
+    display.print("CAL: ");
+    if (!calibrationValueKnown) {
+        display.println("ERROR");
+    } else if (currentCalibrationCm == 0) {
+        display.println("NONE");
+    } else {
+        if (currentCalibrationCm > 0) display.print("+");
+        display.print(currentCalibrationCm);
+        display.println(" cm");
+    }
+
+    display.setCursor(0, 45);
+    display.println("SW2: Measure/Save");
+    display.setCursor(0, 56);
+    display.println("SW3: Cancel");
+    display.display();
+}
+
+// OLEDキャリブレーション結果画面
+void showCalibrationResult(int measuredCm, int newCalCm){
+    if (!oledReady) return;
+
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.println("CALIBRATION SAVED");
+    display.drawFastHLine(0, 12, 128, SSD1306_WHITE);
+    display.setCursor(0, 18);
+    display.print("Measured: ");
+    display.print(measuredCm);
+    display.println(" cm");
+    display.setCursor(0, 31);
+    display.print("Offset: ");
+    if (newCalCm > 0) display.print("+");
+    display.print(newCalCm);
+    display.println(" cm");
+    display.setCursor(0, 53);
+    display.println("Return to ranging...");
+    display.display();
+}
+#endif
 
 // OLED初期設定
 void initOLED(){
@@ -238,6 +548,8 @@ bool processResponse(const String& response){
     }
 
     // 文字列を整数に変換
+    // AT+CALによる補正はRYUW122内部で実施済み
+    // ESP32側では補正値を重ねて加算しない
     distanceCm = distanceStr.toInt();
 
     // 距離情報の後ろにあるRSSIを取得
@@ -273,6 +585,14 @@ bool sendCommand(const String& command, bool ranging = false){
     if (!ranging) {
         delay(1000);
     }
+
+    // 前のコマンドの残留応答を破棄
+    String pending;
+    while (readUWBLine(pending)) {
+        Serial.print("RX (old): ");
+        Serial.println(pending);
+    }
+    receiveBuffer = "";
 
     Serial.print("TX: ");
     Serial.println(command);
@@ -315,6 +635,128 @@ bool sendCommand(const String& command, bool ranging = false){
     return false;
 }
 
+#if UWB_MODE == MODE_ANCHOR
+// 現在の距離補正値をRYUW122から取得（AT+CAL?）
+bool readCalibration(int& calCm){
+    delay(1000);
+    String response;
+    while (readUWBLine(response)) {
+        Serial.print("RX (old): ");
+        Serial.println(response);
+    }
+    receiveBuffer = "";
+
+    Serial.println("TX: AT+CAL?");
+    Serial1.print("AT+CAL?\r\n");
+    Serial1.flush();
+
+    unsigned long start = millis();
+    while (millis() - start < 5000) {
+        if (readUWBLine(response)) {
+            Serial.print("RX: ");
+            Serial.println(response);
+
+            if (response.startsWith("+ERR")) return false;
+            if (!response.startsWith("+CAL=")) continue;
+
+            // 例：+CAL=-8（符号付き整数）
+            String value = response.substring(5);
+            value.trim();
+            if (value.length() == 0 || value.length() > 4) return false;
+
+            int first = (value[0] == '-' || value[0] == '+') ? 1 : 0;
+            if (first == value.length()) return false;
+            for (int i = first; i < value.length(); i++) {
+                if (!isDigit(value[i])) return false;
+            }
+
+            int parsed = value.toInt();
+            if (parsed < CAL_MIN_CM || parsed > CAL_MAX_CM) return false;
+            calCm = parsed;
+            return true;
+        }
+        delay(1);
+    }
+
+    Serial.println("CAL query timeout");
+    return false;
+}
+
+// 測距要求（通常測定とキャリブレーションで共用）
+bool measureDistance(){
+    distanceCm = -1;
+    rssiValue = "--";
+    responseTimeUs = 0;
+
+    String payload = ANCHOR_PAYLOAD;
+    return sendCommand("AT+ANCHOR_SEND=" + String(TAG_ADDRESS) + "," +
+                       String(payload.length()) + "," + payload, true);
+}
+
+// キャリブレーション実行
+// 成功時だけ書き込み、通常測定の成功率には含めない
+bool calibrateDistance(){
+    showOLEDStatus("CAL...");
+    int currentCalCm = 0;
+    calibrationValueKnown = readCalibration(currentCalCm);
+    if (!calibrationValueKnown) {
+        showCalibrationScreen("CAL read error");
+        return false;
+    }
+    currentCalibrationCm = currentCalCm;
+
+    // SW2押下後、新しい測距結果を取得する
+    if (!measureDistance()) {
+        showCalibrationScreen("No data. Retry SW2");
+        return false;
+    }
+
+    int measuredCm = distanceCm;
+
+    // 0cmは既存補正により下限に丸められている可能性がある
+    // この場合は元の距離が特定できないため保存しない
+    if (measuredCm <= 0) {
+        showCalibrationScreen("0cm. Check position");
+        return false;
+    }
+
+    // 測距結果には現在のAT+CAL補正が反映されている
+    // 既存補正値に今回の差分を加算して新しい補正値を算出
+    long newCal = (long)currentCalCm + CAL_REFERENCE_CM - measuredCm;
+
+    Serial.printf("CAL: measured=%d cm, reference=%d cm, old=%d cm, new=%ld cm\n",
+                  measuredCm, CAL_REFERENCE_CM, currentCalCm, newCal);
+
+    // AT+CALの設定範囲外なら変更せず、再試行を促す
+    if (newCal < CAL_MIN_CM || newCal > CAL_MAX_CM) {
+        showCalibrationScreen("CAL out of range");
+        return false;
+    }
+
+    int newCalCm = (int)newCal;
+
+    // 同値の場合はフラッシュへの不要な書き込みを行わない
+    if (newCalCm != currentCalCm) {
+        bool saved = sendCommand("AT+CAL=" + String(newCalCm));
+
+        // +OKの有無に加え、設定値を読み返して確認する
+        int actualCalCm = 0;
+        calibrationValueKnown = readCalibration(actualCalCm);
+        if (calibrationValueKnown) currentCalibrationCm = actualCalCm;
+        if (!calibrationValueKnown || actualCalCm != newCalCm) {
+            Serial.println("CAL save could not be verified");
+            showCalibrationScreen("CAL verify error");
+            return false;
+        }
+        if (!saved) Serial.println("CAL saved (verified by query)");
+    }
+
+    Serial.println("Calibration Saved");
+    showCalibrationResult(measuredCm, newCalCm);
+    delay(1500);
+    return true;
+}
+#endif
 
 // UWB初期設定
 bool initUWB(){
@@ -335,6 +777,9 @@ bool initUWB(){
         if (!sendCommand("AT+ADDRESS=" + String(ANCHOR_ADDRESS))) return false;
         //RSSIの表示を有効にする 0:無効, 1:有効
         if (!sendCommand("AT+RSSI=1")) return false;
+
+        // AT+CALはモジュール内フラッシュに保存される
+        // 起動時に上書きせず、前回のキャリブレーション値を使用
     #else
         if (!sendCommand("AT+ADDRESS=" + String(TAG_ADDRESS))) return false;
         //TAGの無線回路の動作時間と停止時間を設定 TAGのみ
@@ -342,8 +787,6 @@ bool initUWB(){
         if (!sendCommand("AT+TAGD=0,0")) return false;
 
         //ANCHORから測距要求を受けた際に返すデータを設定
-        //- 4：データのバイト数, - PONG：送信するデータ
-        //ANCHORが要求するまで、TAG側でデータを保持します。
         //ペイロード長は文字列の長さから自動計算
         String payload = TAG_PAYLOAD;
 
@@ -383,6 +826,8 @@ void setup(){
     if (initialized) {
         Serial.println("UWB Ready");
         #if UWB_MODE == MODE_ANCHOR
+        loadMeasureInterval();
+        initSwitches();
         showOLEDStatus("WAIT...");
         #else
         showOLEDStatus("READY");
@@ -409,31 +854,172 @@ void loop(){
 
     #if UWB_MODE == MODE_ANCHOR
         static unsigned long lastMeasure = 0;
-        if (millis() - lastMeasure >= MEASURE_INTERVAL) {
+
+        // モード切替表示は測距を止めずに約1秒後に消去する
+        if (modeNoticeActive && millis() - modeNoticeStart >= MODE_NOTICE_MS) {
+            clearModeNotice();
+        }
+
+        // 毎回全スイッチの状態を更新
+        bool sw1 = switchPressed(0);
+        bool sw2 = switchPressed(1);
+        bool sw3 = switchPressed(2);
+        bool sw4 = switchPressed(3);
+
+        // 測定周期設定中は通常測定を停止し、ボタンの役割を切り替える
+        if (intervalSettingMode) {
+            if (sw1) {
+                // 保存に成功した場合のみ新しい周期を反映する
+                if (saveMeasureInterval(editingInterval)) {
+                    measureInterval = editingInterval;
+                    intervalSettingMode = false;
+                    Serial.printf("Measure interval saved: %lu ms\n",
+                                  (unsigned long)measureInterval);
+
+                    showOLEDStatus("WAIT...");
+                    // 設定終了後すぐに測距を開始
+                    lastMeasure = millis() - measureInterval;
+                } else {
+                    Serial.println("NVS save failed");
+                    showIntervalScreen(true);
+                }
+            } else if (sw3) {
+                // 3000msを超えないように100ms加算
+                if (editingInterval < MEASURE_INTERVAL_MAX) {
+                    editingInterval += MEASURE_INTERVAL_STEP;
+                }
+                showIntervalScreen();
+            } else if (sw4) {
+                // 100msを下回らないように100ms減算
+                if (editingInterval > MEASURE_INTERVAL_MIN) {
+                    editingInterval -= MEASURE_INTERVAL_STEP;
+                }
+                showIntervalScreen();
+            }
+
+            delay(1);
+            return;
+        }
+
+        // SW4を押すたびに通常測定の一時停止・再開を切り替える
+        // キャリブレーション中はSW4の操作を無効にする
+        if (!calibrationMode && sw4) {
+            measurementPaused = !measurementPaused;
+
+            if (measurementPaused) {
+                clearModeNotice();
+                Serial.println("Measurement Paused");
+                showPauseStatus(true);
+            } else {
+                Serial.println("Measurement Resumed");
+                // 停止前の距離を混ぜずに、新しい測距結果から平均を開始
+                resetDistanceAverage();
+                normalDistanceValid = false;
+                showPauseStatus(false);
+                // 再開後すぐに測距を開始する
+                lastMeasure = millis() - measureInterval;
+            }
+
+            delay(1);
+            return;
+        }
+
+        // 一時停止中は測距要求、成功率・通信途絶のカウントを停止
+        // SW4で再開するまでSW1～SW3の操作も無効にする
+        if (measurementPaused) {
+            delay(1);
+            return;
+        }
+
+        // 通常測定中にSW1を押すとキャリブレーションモードへ
+        if (!calibrationMode && sw1) {
+            calibrationMode = true;
+            // 補正値が変わる可能性があるため平均履歴を初期化
+            modeNoticeActive = false;
+            resetDistanceAverage();
+            normalDistanceValid = false;
+
+            // キャリブレーション画面に入るたびに現在の補正値を取得
+            showOLEDStatus("CAL READ");
+            calibrationValueKnown = readCalibration(currentCalibrationCm);
+            showCalibrationScreen();
+            return;
+        }
+
+        // キャリブレーションモード中は通常測定を停止
+        if (calibrationMode) {
+            // SW3を優先：測距・保存を行わず通常測定へ戻る
+            if (sw3) {
+                calibrationMode = false;
+                consecutiveFailures = 0;
+                showOLEDStatus("WAIT...");
+                lastMeasure = millis() - measureInterval;
+            } else if (sw2) {
+                // SW2を押した時点で測距し補正値を保存
+                if (calibrateDistance()) {
+                    calibrationMode = false;
+                    consecutiveFailures = 0;
+                    showOLEDStatus("WAIT...");
+                    lastMeasure = millis() - measureInterval;
+                }
+            }
+            delay(1);
+            return;
+        }
+
+        // 通常測定中にSW2を押すと測定周期設定画面へ
+        if (sw2) {
+            intervalSettingMode = true;
+            modeNoticeActive = false;
+            normalDistanceValid = false;
+            editingInterval = measureInterval;
+            showIntervalScreen();
+            return;
+        }
+
+        // 通常測定中にSW3を押すとRAW/AVE MODEを切り替える
+        if (sw3) {
+            averageMode = !averageMode;
+            modeNoticeActive = true;
+            modeNoticeStart = millis();
+
+            Serial.println(averageMode ? "AVE MODE" : "RAW MODE");
+
+            // 有効な直近の測距結果があれば切替後の距離をすぐに表示
+            if (normalDistanceValid) {
+                showDistance(getDisplayDistance(distanceCm));
+            } else if (oledReady) {
+                // 未測距・通信エラー時も現在のステータス表示を維持する
+                drawModeNotice();
+                display.display();
+            }
+        }
+
+        if (millis() - lastMeasure >= measureInterval) {
             lastMeasure = millis();
             // 測距要求回数をカウント
             measureCount++;
 
-            distanceCm = -1;
-            rssiValue = "--";
-            responseTimeUs = 0;
-
-            // ANCHORから送信するペイロード
-            String payload = ANCHOR_PAYLOAD;
-
-            if (sendCommand("AT+ANCHOR_SEND=" + String(TAG_ADDRESS) + "," + String(payload.length()) + "," + payload, true)) {
+            if (measureDistance()) {
                 // 測距成功回数をカウント
                 successCount++;
                 // 連続失敗回数をリセット
                 consecutiveFailures = 0;
-                // OLEDに距離・RSSI・成功率を表示
-                showDistance(distanceCm);
+                // AT+CAL補正済みの有効な測距結果を移動平均に追加
+                addDistanceSample(distanceCm);
+                normalDistanceValid = true;
+
+                // RAWまたはAVEの距離・RSSI・成功率を表示
+                showDistance(getDisplayDistance(distanceCm));
             } else {
                 // 連続失敗回数をカウント
                 consecutiveFailures++;
+                normalDistanceValid = false;
                 Serial.println("Ranging Failed");
                 // 連続して3回失敗したら通信途絶と判定
                 if (consecutiveFailures >= NO_SIGNAL_COUNT) {
+                    // 通信復帰時に古い測距結果が混ざらないようにする
+                    resetDistanceAverage();
                     showOLEDStatus("NO SIGNAL");
                 } else {
                     showOLEDStatus("NO DATA");
@@ -447,4 +1033,3 @@ void loop(){
 
     delay(1);
 }
-
